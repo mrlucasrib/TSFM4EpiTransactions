@@ -2,18 +2,25 @@ from __future__ import annotations
 
 import logging
 import os
+import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from utils_exp.fixed_window_splitter import FixedWindowSplitter
 import mlflow
-import mlflow.client
-import mlflow.experiments
 from gluonts.dataset.common import FileDataset
 from gluonts.model.evaluation import evaluate_forecasts
 from gluonts.ev.metrics import MASE, MeanWeightedSumQuantileLoss, MSIS, NRMSE, MAE, SMAPE, RMSE, MAPE
 from gluonts.itertools import batcher
 from utils_exp.metrics import R2Score
+from utils_exp.apm import (
+    apm_begin_transaction,
+    apm_capture_exception,
+    apm_capture_message,
+    apm_end_transaction,
+    apm_labels,
+    apm_span,
+)
 from utils_exp.splitter import TSFMExperimentSplitter
 import numpy as np
 import pandas as pd
@@ -64,43 +71,75 @@ class MLExperimentFacade:
         self, model_name: str, dataset_path, predictor: Predictor, num_samples: int, save_predictions: bool = True
     ) -> None:
         self.model_name = model_name
-        mlflow.start_run(run_name=model_name, experiment_id=self.experiment_id)
-        logger.info(f"Starting experiment {model_name}")
-        mlflow.log_params(self.__dict__)
-        mlflow.log_params(
-            {
-                "model_name": model_name,
-                "dataset_path": dataset_path,
-                "num_samples": num_samples,
-                "save_predictions": save_predictions,
-            }
+        transaction_name = f"model_run:{model_name}"
+        apm_begin_transaction(transaction_name)
+        apm_labels(
+            model_name=model_name,
+            experiment_name=self.experiment_name,
+            prediction_length=self.prediction_length,
+            context_length=self.context_length,
+            frequency=self.frequency,
         )
-
-        dataset = self.get_data(dataset_path, frequency=self.frequency)
-        logger.info(f"Data loaded from {dataset_path}")
-        forecast_it, ts_it = self.make_evaluation_predictions(
-            predictor=predictor, dataset=dataset, num_samples=num_samples
-        )
-        forecast = list(forecast_it)
-        
-        # Save predictions before evaluation (test_data can be reused)
-        if save_predictions:
-            predictions_path = self._save_predictions(
-                forecasts=forecast,
-                test_data=ts_it,
-                model_name=model_name,
-                experiment_name=self.experiment_name,
-                context_length=self.context_length,
-                prediction_length=self.prediction_length,
+        result = "success"
+        try:
+            mlflow.start_run(run_name=model_name, experiment_id=self.experiment_id)
+            logger.info(f"Starting experiment {model_name}")
+            mlflow.log_params(
+                {
+                    "model_name": model_name,
+                    "dataset_path": dataset_path,
+                }
             )
-            mlflow.log_artifact(predictions_path)
-        
-        metrics_disease = self._evaluate(forecast, ts_it, model_name, self.experiment_name, self.context_length, self.prediction_length, axis=None)
-        metrics_all = self._evaluate(forecast, ts_it, model_name, self.experiment_name, self.context_length, self.prediction_length,  axis=1)
-        logger.info(f"Metrics calculated")
-        mlflow.log_artifact(metrics_disease)
-        mlflow.log_artifact(metrics_all)
-        mlflow.end_run()
+
+            with apm_span("load_data"):
+                dataset = self.get_data(dataset_path, frequency=self.frequency)
+            logger.info(f"Data loaded from {dataset_path}")
+
+            with apm_span("make_predictions"):
+                forecast_it, ts_it = self.make_evaluation_predictions(
+                    predictor=predictor, dataset=dataset, num_samples=num_samples
+                )
+                forecast = list(forecast_it)
+
+            # Save predictions before evaluation (test_data can be reused)
+            if save_predictions:
+                with apm_span("save_predictions"):
+                    self._save_predictions(
+                        forecasts=forecast,
+                        test_data=ts_it,
+                        model_name=model_name,
+                        experiment_name=self.experiment_name,
+                        context_length=self.context_length,
+                        prediction_length=self.prediction_length,
+                    )
+            with apm_span("evaluate_disease"):
+                self._evaluate(
+                    forecast,
+                    ts_it,
+                    model_name,
+                    self.experiment_name,
+                    self.context_length,
+                    self.prediction_length,
+                    axis=None,
+                )
+            with apm_span("evaluate_aggregate"):
+                self._evaluate(
+                    forecast,
+                    ts_it,
+                    model_name,
+                    self.experiment_name,
+                    self.context_length,
+                    self.prediction_length,
+                    axis=1,
+                )
+            logger.info("Metrics calculated")
+        except Exception:
+            result = "failure"
+            apm_capture_exception()
+            raise
+        finally:
+            mlflow.end_run()
+            apm_end_transaction(transaction_name, result=result)
 
     def get_data(self, path: str, frequency: str) -> Dataset:
         return FileDataset(
@@ -148,21 +187,28 @@ class MLExperimentFacade:
     def _evaluate(self, forecasts, ts, model_name: str, disease_code: str, contex_length: int, prediction_length: int, axis=None) -> str:
         result_rows = []
         logger.info(f"Evaluating forecasts")
-        metrics = (
-            evaluate_forecasts(
-                forecasts,
-                test_data=ts,
-                metrics=[
-                    MASE(),
-                    MeanWeightedSumQuantileLoss(np.arange(0.1, 1.0, 0.1)),
-                    MSIS(),
-                    NRMSE(forecast_type="0.5"),
-                    R2Score(forecast_type="0.5"),
-                    MAE(), SMAPE(), RMSE(), MAPE()
-                ],
-                axis=axis,
+        with warnings.catch_warnings(record=True) as caught_warnings:
+            warnings.simplefilter("always", RuntimeWarning)
+            metrics = (
+                evaluate_forecasts(
+                    forecasts,
+                    test_data=ts,
+                    metrics=[
+                        MASE(),
+                        MeanWeightedSumQuantileLoss(np.arange(0.1, 1.0, 0.1)),
+                        MSIS(),
+                        NRMSE(forecast_type="0.5"),
+                        R2Score(forecast_type="0.5"),
+                        MAE(), SMAPE(), RMSE(), MAPE()
+                    ],
+                    axis=axis,
+                )
             )
-        )
+        for warning in caught_warnings:
+            if issubclass(warning.category, RuntimeWarning):
+                warning_message = f"RuntimeWarning during evaluation: {warning.message}"
+                logger.warning(warning_message)
+                apm_capture_message(warning_message, level="warning")
         metrics["Model"] = model_name
         metrics["Disease"] = disease_code
         metrics["Context"] = contex_length

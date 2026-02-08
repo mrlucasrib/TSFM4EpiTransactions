@@ -59,8 +59,13 @@ SELECTED_DISEASES = [
     "TUBE",
     "VARC",
     "ZIKA",
-#    "DENG",
+   "DENG",
 ]
+
+# Windowing configuration constants
+MAX_CONSECUTIVE_ZEROS = 3
+MIN_WINDOW_SIZE = 24
+MAX_ZERO_RATIO = 0.3
 
 
 class SinanDataExtractor:
@@ -69,10 +74,14 @@ class SinanDataExtractor:
         disease_codes: list[str],
         path: str,
         frequency: str,
+        max_consecutive_zeros: int = MAX_CONSECUTIVE_ZEROS,
+        min_window_size: int = MIN_WINDOW_SIZE,
     ) -> None:
         self.path = path if path else DEFAULT_PATH
         self.disease_codes = disease_codes if disease_codes else SELECTED_DISEASES
         self.frequency = frequency if frequency else "ME"
+        self.max_consecutive_zeros = max_consecutive_zeros
+        self.min_window_size = min_window_size
         self.sinan = SINAN().load()
 
     def extract(self) -> None:
@@ -156,8 +165,8 @@ class SinanDataExtractor:
                         "There are more than 24 years between the max and min date in the dataset, it should be a problem"
                     )
                 
-                grouped_df = self.filter_by_threshold(grouped_df)
-                SAVE_PATH = f"{self.path}/processed_gluonts"
+                grouped_df = self._apply_windowing(grouped_df)
+                SAVE_PATH = f"{self.path}/processed_gluonts_{str(self.frequency).lower()}"
                 Path(SAVE_PATH).mkdir(parents=True, exist_ok=True)
                 self.to_gluonts_format(
                     grouped_df, f"{SAVE_PATH}/{disease_name}.parquet"
@@ -169,38 +178,156 @@ class SinanDataExtractor:
                 )
                 ERRORS.append(disease_name)
                 continue
-    def filter_by_threshold(self, df: pd.DataFrame, length_threshold: int = 80, mean_threshold: float = 50) -> pd.DataFrame:
-        """Filters out items with a length below a specified threshold and a mean target value below a specified threshold.
-
-        This method removes items from the dataset whose length is below the given threshold and whose mean target value is below the given threshold. This can help in focusing on items with more significant activity.
-
-        Args:
-            df: DataFrame with the dataset.
-            length_threshold: The length threshold below which items will be removed.
-            mean_threshold: The mean target value threshold below which items will be removed.
-
-        Returns:
-            DataFrame with items filtered by the length and mean target value thresholds.
+    
+    def _get_default_length_threshold(self) -> int:
+        """Calculate appropriate length threshold based on frequency.
+        
+        Returns default threshold that corresponds to approximately 6-7 years of data:
+        - Monthly (M, ME, MS): 80 periods
+        - Weekly (W): 350 periods
+        - Daily (D): 2400 periods
         """
-        item_lengths = df.groupby("item_id").size()
-        mean_values = df.groupby("item_id")["target"].mean()
-        filtered_items = mean_values[(item_lengths > length_threshold) & (mean_values > mean_threshold)].index
+        freq_map = {
+            "M": 80,
+            "ME": 80,
+            "MS": 80,
+            "W": 80,
+            "W-SUN": 350,
+            "W-MON": 350,
+            "W-TUE": 350,
+            "W-WED": 350,
+            "W-THU": 350,
+            "W-FRI": 350,
+            "W-SAT": 350,
+            "D": 80,
+        }
+        return freq_map.get(self.frequency, 80)
+    
+    def _create_windowed_items(self, df: pd.DataFrame) -> list[tuple]:
+        """Create non-overlapping windows for each item_id based on consecutive zero constraints.
         
-        if len(filtered_items) < len(mean_values):
-            removed_items = mean_values[(item_lengths <= length_threshold) | (mean_values <= mean_threshold)].index
-            logger.warning(
-                f"Removing items with length below {length_threshold} or mean target value below {mean_threshold}: {removed_items.tolist()}"
-            )
+        Each window must:
+        - Have no more than max_consecutive_zeros consecutive zeros
+        - Have no more than MAX_ZERO_RATIO of zeros at any prefix
+        - Have at least min_window_size points
         
-        filtered_df = df[df["item_id"].isin(filtered_items)]
+        Leading zeros are discarded. Orphaned tail windows (< min_window_size) are removed.
         
-        if filtered_df.empty:
-            raise ValueError("The resulting DataFrame is empty after filtering by length and mean thresholds.")
+        Args:
+            df: DataFrame with timestamp, item_id, and target columns.
         
-        if len(filtered_df["item_id"].unique()) < 5:
-            raise ValueError("The number of unique item IDs is less than 5, which is insufficient for analysis.")
+        Returns:
+            List of (orig_item_id, window_idx, row_indices) tuples for all valid windows.
+        """
+        windows = []
         
-        return filtered_df
+        for item_id in df["item_id"].unique():
+            item_df = df[df["item_id"] == item_id].reset_index(drop=True)
+            targets = item_df["target"].values
+            
+            # Find first non-zero index
+            first_nonzero = None
+            for i in range(len(targets)):
+                if targets[i] != 0:
+                    first_nonzero = i
+                    break
+            
+            if first_nonzero is None:
+                # All zeros, skip this item
+                logger.warning(f"Item {item_id} has all zero targets, skipping")
+                continue
+            
+            # Start from first non-zero
+            current_window_start = first_nonzero
+            consecutive_zeros = 0
+            zero_count = 0
+            window_idx = 0
+            i = first_nonzero
+            
+            while i < len(targets):
+                if targets[i] == 0:
+                    consecutive_zeros += 1
+                    zero_count += 1
+                else:
+                    consecutive_zeros = 0
+                
+                window_len = i - current_window_start + 1
+                if window_len > 0 and (zero_count / window_len) > MAX_ZERO_RATIO:
+                    # Discard current window and restart after this zero run
+                    i += 1
+                    while i < len(targets) and targets[i] == 0:
+                        i += 1
+                    current_window_start = i
+                    consecutive_zeros = 0
+                    zero_count = 0
+                    continue
+                
+                # Check if we exceeded max consecutive zeros
+                if consecutive_zeros > self.max_consecutive_zeros:
+                    # Close current window if it's big enough
+                    window_end = i - consecutive_zeros  # Exclude the zero sequence
+                    window_size = window_end - current_window_start
+                    if window_size >= self.min_window_size:
+                        row_indices = list(range(current_window_start, window_end))
+                        windows.append((item_id, window_idx, row_indices))
+                        logger.debug(
+                            f"Created window for item {item_id}_{window_idx}: size={window_size}"
+                        )
+                        window_idx += 1
+                    
+                    # Start new window after zero sequence
+                    i += 1
+                    while i < len(targets) and targets[i] == 0:
+                        i += 1
+                    current_window_start = i
+                    consecutive_zeros = 0
+                    zero_count = 0
+                    continue
+                
+                i += 1
+            
+            # Handle tail window
+            final_size = len(targets) - current_window_start
+            if final_size >= self.min_window_size:
+                row_indices = list(range(current_window_start, len(targets)))
+                windows.append((item_id, window_idx, row_indices))
+                logger.debug(f"Created window for item {item_id}_{window_idx}: size={final_size}")
+            elif final_size > 0:
+                logger.debug(f"Discarded orphaned tail window for item {item_id}: size={final_size} < {self.min_window_size}")
+        
+        return windows
+    
+    def _apply_windowing(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Apply windowing to create suffixed item_ids for each window.
+        
+        Args:
+            df: DataFrame with timestamp, item_id, and target columns.
+        
+        Returns:
+            DataFrame with new windowed item_ids (format: "{orig_id}_{window_idx}").
+        """
+        windows = self._create_windowed_items(df)
+        
+        if not windows:
+            raise ValueError("No valid windows created after applying windowing constraints.")
+        
+        windowed_rows = []
+        for orig_item_id, window_idx, row_indices in windows:
+            item_df = df[df["item_id"] == orig_item_id].reset_index(drop=True)
+            window_data = item_df.iloc[row_indices].copy()
+            window_data["item_id"] = f"{orig_item_id}_{window_idx}"
+            windowed_rows.append(window_data)
+        
+        windowed_df = pd.concat(windowed_rows, ignore_index=True).sort_values(
+            by=["item_id", "timestamp"]
+        )
+        
+        logger.info(
+            f"Created {len(windows)} windows from {len(df['item_id'].unique())} original items. "
+            f"New dataset has {len(windowed_df['item_id'].unique())} windowed items."
+        )
+        
+        return windowed_df
     def _fill_missing_date(self, df: pd.DataFrame) -> pd.DataFrame:
         """Fills missing dates with 0 cases in the provided DataFrame based on the selected frequency.
 
@@ -255,8 +382,8 @@ class SinanDataExtractor:
 
     def to_gluonts_format(self, df: pd.DataFrame, path: str) -> None:
         df.set_index(["timestamp"], inplace=True)
-        gluonts_df = PandasDataset.from_long_dataframe(df, item_id="item_id", freq="M")
-        ParquetWriter(metadata={"freq": "M"}).write_to_file(gluonts_df, path)
+        gluonts_df = PandasDataset.from_long_dataframe(df, item_id="item_id", freq=self.frequency)
+        ParquetWriter(metadata={"freq": self.frequency}).write_to_file(gluonts_df, path)
 
 
 if __name__ == "__main__":

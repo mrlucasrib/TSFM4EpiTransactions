@@ -26,6 +26,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     python3 -m pip install --upgrade pip==24.3.1 && \
     python3 -m pip install -r /workspaces/$EXPERIMENT_PATH/requirements.txt --target /packages
 
+
 FROM python:3.10-slim-bookworm AS runner
 WORKDIR /workspaces
 
@@ -36,6 +37,11 @@ ENV EXPERIMENT_PATH_ENV=$EXPERIMENT_PATH
 COPY --from=model_fetcher /models /models
 
 COPY --from=builder /packages /usr/local/lib/python3.10/site-packages
+
+RUN --mount=type=cache,target=/root/.cache/pip \ 
+    python3 -m pip install --upgrade pip==24.3.1 && \
+    python3 -m pip install stackprinter
+
 
 ENV MLFLOW_TRACKING_URI=/artifacts/mlruns
 COPY utils_exp/ /workspaces/utils_exp
