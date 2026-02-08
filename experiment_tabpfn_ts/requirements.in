@@ -1,0 +1,4 @@
+git+https://github.com/PriorLabs/tabpfn-time-series.git@v1.0.0
+numpy
+gluonts
+torch

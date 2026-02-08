@@ -1,0 +1,6 @@
+"granite-tsfm @ git+https://github.com/ibm-granite/granite-tsfm.git@v0.3.2"
+pandas
+torch
+numpy
+gluonts
+mlflow

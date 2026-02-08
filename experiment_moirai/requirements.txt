@@ -60,6 +60,10 @@ dill==0.3.8
     #   multiprocess
 docker==7.1.0
     # via mlflow
+elastic-apm==6.23.0
+    # via -c requirements-shared.txt
+traceback-with-variables==2.2.1
+    # via -c requirements-shared.txt
 einops==0.7.0
     # via uni2ts
 filelock==3.16.1

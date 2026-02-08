@@ -1,6 +1,7 @@
 #!/bin/bash
 set -e
-sizes=("tiny" "mini" "small" "base" "large")
+sizes=("base")
+# ("tiny" "mini" "small" "base" "large")
 
 for size in "${sizes[@]}"; do
     huggingface-cli download --repo-type model --cache-dir /root/.cache/huggingface --local-dir /models/chronos-t5-${size} amazon/chronos-t5-${size}

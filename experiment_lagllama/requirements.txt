@@ -81,6 +81,10 @@ docker==7.1.0
     # via
     #   -c requirements-shared.txt
     #   mlflow
+elastic-apm==6.23.0
+    # via -c requirements-shared.txt
+traceback-with-variables==2.2.1
+    # via -c requirements-shared.txt
 docker-pycreds==0.4.0
     # via
     #   -c requirements-shared.txt
