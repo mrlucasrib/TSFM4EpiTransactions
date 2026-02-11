@@ -43,6 +43,7 @@ class ConformalExperimentFacade:
         calibration_ratio: float = 0.2,
         confidence_level: float = 0.9,
         gamma: float = 0.05,
+        quantile_levels: list[float] | None = None,
     ) -> None:
         self.experiment_name = experiment_name
         self.artifacts_path = artifacts_path
@@ -52,6 +53,17 @@ class ConformalExperimentFacade:
         self.calibration_ratio = calibration_ratio
         self.confidence_level = confidence_level
         self.gamma = gamma
+        self.quantile_levels = quantile_levels or [
+            0.1,
+            0.2,
+            0.3,
+            0.4,
+            0.5,
+            0.6,
+            0.7,
+            0.8,
+            0.9,
+        ]
         self.splitter = FixedWindowSplitter(
             window_size=context_length,
             step_size=prediction_length,
@@ -76,7 +88,14 @@ class ConformalExperimentFacade:
         )
         forecasts = list(forecast_it)
 
-        y_true_all, y_pred_all, window_index, horizon_step, item_ids = self._flatten_predictions(
+        (
+            y_true_all,
+            y_pred_all,
+            window_index,
+            horizon_step,
+            item_ids,
+            quantile_map,
+        ) = self._flatten_predictions(
             forecasts=forecasts,
             test_data=test_data,
         )
@@ -96,12 +115,21 @@ class ConformalExperimentFacade:
             "window_index": [],
             "horizon_step": [],
         }
+        for key in quantile_map:
+            results_by_item[key] = []
 
         for item_id, indices in indices_by_item.items():
             series_indices = np.asarray(indices, dtype=int)
+            series_y_true = y_true_all[series_indices]
+            series_y_pred = y_pred_all[series_indices]
+            finite_mask = np.isfinite(series_y_true)
+            if not np.all(finite_mask):
+                series_indices = series_indices[finite_mask]
+                series_y_true = series_y_true[finite_mask]
+                series_y_pred = series_y_pred[finite_mask]
             series = self._run_conformal_for_series(
-                y_true=y_true_all[series_indices],
-                y_pred=y_pred_all[series_indices],
+                y_true=series_y_true,
+                y_pred=series_y_pred,
             )
             if series is None:
                 continue
@@ -113,6 +141,8 @@ class ConformalExperimentFacade:
             results_by_item["y_upper"].append(y_upper)
             results_by_item["window_index"].append(window_index[series_indices][split_idx:])
             results_by_item["horizon_step"].append(horizon_step[series_indices][split_idx:])
+            for key, values in quantile_map.items():
+                results_by_item[key].append(values[series_indices][split_idx:])
 
         result = {
             "item_id": np.asarray(results_by_item["item_id"], dtype=object),
@@ -123,6 +153,10 @@ class ConformalExperimentFacade:
             "window_index": np.concatenate(results_by_item["window_index"]) if results_by_item["window_index"] else np.array([]),
             "horizon_step": np.concatenate(results_by_item["horizon_step"]) if results_by_item["horizon_step"] else np.array([]),
         }
+        for key in quantile_map:
+            result[key] = (
+                np.concatenate(results_by_item[key]) if results_by_item[key] else np.array([])
+            )
 
         if save_predictions:
             self._save_predictions(model_name=model_name, results=result)
@@ -146,18 +180,35 @@ class ConformalExperimentFacade:
         self,
         forecasts: list[Any],
         test_data: Any,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        dict[str, np.ndarray],
+    ]:
         y_true: list[float] = []
         y_pred: list[float] = []
         window_index: list[int] = []
         horizon_step: list[int] = []
         item_ids: list[str] = []
+        quantile_store: dict[str, list[float]] = {
+            f"predicted_p{int(q * 100)}": [] for q in self.quantile_levels
+        }
 
         window = 0
         for label_entry, forecast in zip(test_data.label, forecasts):
             actual_values = label_entry["target"]
             predicted_mean = forecast.mean
             item_id = label_entry.get("item_id") or getattr(forecast, "item_id", None) or "unknown"
+            quantile_values: dict[str, np.ndarray] = {}
+            for q in self.quantile_levels:
+                key = f"predicted_p{int(q * 100)}"
+                try:
+                    quantile_values[key] = forecast.quantile(q)
+                except (AttributeError, KeyError, ValueError):
+                    quantile_values[key] = None
             steps = min(len(actual_values), len(predicted_mean), self.prediction_length)
             for step in range(steps):
                 y_true.append(float(actual_values[step]))
@@ -165,6 +216,11 @@ class ConformalExperimentFacade:
                 window_index.append(window)
                 horizon_step.append(step + 1)
                 item_ids.append(str(item_id))
+                for key, values in quantile_values.items():
+                    if values is None:
+                        quantile_store[key].append(float("nan"))
+                    else:
+                        quantile_store[key].append(float(values[step]))
             window += 1
 
         return (
@@ -173,6 +229,7 @@ class ConformalExperimentFacade:
             np.asarray(window_index, dtype=int),
             np.asarray(horizon_step, dtype=int),
             np.asarray(item_ids, dtype=object),
+            {key: np.asarray(values, dtype=float) for key, values in quantile_store.items()},
         )
 
     def _run_conformal_for_series(
@@ -180,13 +237,6 @@ class ConformalExperimentFacade:
         y_true: np.ndarray,
         y_pred: np.ndarray,
     ) -> tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
-        if len(y_true) == 0:
-            return None
-
-        finite_mask = np.isfinite(y_true)
-        if not np.all(finite_mask):
-            y_true = y_true[finite_mask]
-            y_pred = y_pred[finite_mask]
         if len(y_true) == 0:
             return None
 
