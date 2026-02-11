@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
 from gluonts.dataset.common import FileDataset
 from mapie.regression import MapieTimeSeriesRegressor
 from sklearn.base import BaseEstimator, RegressorMixin
@@ -95,6 +96,7 @@ class ConformalExperimentFacade:
             horizon_step,
             item_ids,
             quantile_map,
+            datetimes,
         ) = self._flatten_predictions(
             forecasts=forecasts,
             test_data=test_data,
@@ -108,6 +110,7 @@ class ConformalExperimentFacade:
 
         results_by_item: dict[str, list[np.ndarray]] = {
             "item_id": [],
+            "datetime": [],
             "y_true": [],
             "y_pred": [],
             "y_lower": [],
@@ -135,6 +138,7 @@ class ConformalExperimentFacade:
                 continue
             split_idx, y_test, y_pred_test, y_lower, y_upper = series
             results_by_item["item_id"].extend([item_id] * len(y_test))
+            results_by_item["datetime"].append(datetimes[series_indices][split_idx:])
             results_by_item["y_true"].append(y_test)
             results_by_item["y_pred"].append(y_pred_test)
             results_by_item["y_lower"].append(y_lower)
@@ -144,8 +148,24 @@ class ConformalExperimentFacade:
             for key, values in quantile_map.items():
                 results_by_item[key].append(values[series_indices][split_idx:])
 
+            if save_predictions:
+                item_result = {
+                    "item_id": np.asarray([item_id] * len(y_test), dtype=object),
+                    "datetime": datetimes[series_indices][split_idx:],
+                    "y_true": y_test,
+                    "y_pred": y_pred_test,
+                    "y_lower": y_lower,
+                    "y_upper": y_upper,
+                    "window_index": window_index[series_indices][split_idx:],
+                    "horizon_step": horizon_step[series_indices][split_idx:],
+                }
+                for key, values in quantile_map.items():
+                    item_result[key] = values[series_indices][split_idx:]
+                self._save_item_predictions(model_name=model_name, item_id=item_id, results=item_result)
+
         result = {
             "item_id": np.asarray(results_by_item["item_id"], dtype=object),
+            "datetime": np.concatenate(results_by_item["datetime"]) if results_by_item["datetime"] else np.array([]),
             "y_true": np.concatenate(results_by_item["y_true"]) if results_by_item["y_true"] else np.array([]),
             "y_pred": np.concatenate(results_by_item["y_pred"]) if results_by_item["y_pred"] else np.array([]),
             "y_lower": np.concatenate(results_by_item["y_lower"]) if results_by_item["y_lower"] else np.array([]),
@@ -172,7 +192,7 @@ class ConformalExperimentFacade:
         _, test_template = self.splitter.split(dataset)
         test_data = test_template.generate_instances(
             prediction_length=self.prediction_length,
-            distance=None,
+            distance=self.prediction_length,
         )
         return predictor.predict(test_data.input, num_samples=num_samples), test_data
 
@@ -187,12 +207,14 @@ class ConformalExperimentFacade:
         np.ndarray,
         np.ndarray,
         dict[str, np.ndarray],
+        np.ndarray,
     ]:
         y_true: list[float] = []
         y_pred: list[float] = []
         window_index: list[int] = []
         horizon_step: list[int] = []
         item_ids: list[str] = []
+        datetimes: list[pd.Timestamp] = []
         quantile_store: dict[str, list[float]] = {
             f"predicted_p{int(q * 100)}": [] for q in self.quantile_levels
         }
@@ -202,6 +224,7 @@ class ConformalExperimentFacade:
             actual_values = label_entry["target"]
             predicted_mean = forecast.mean
             item_id = label_entry.get("item_id") or getattr(forecast, "item_id", None) or "unknown"
+            forecast_start = label_entry.get("start")
             quantile_values: dict[str, np.ndarray] = {}
             for q in self.quantile_levels:
                 key = f"predicted_p{int(q * 100)}"
@@ -211,6 +234,7 @@ class ConformalExperimentFacade:
                     quantile_values[key] = None
             steps = min(len(actual_values), len(predicted_mean), self.prediction_length)
             for step in range(steps):
+                datetimes.append(self._step_datetime(forecast_start, step))
                 y_true.append(float(actual_values[step]))
                 y_pred.append(float(predicted_mean[step]))
                 window_index.append(window)
@@ -230,6 +254,7 @@ class ConformalExperimentFacade:
             np.asarray(horizon_step, dtype=int),
             np.asarray(item_ids, dtype=object),
             {key: np.asarray(values, dtype=float) for key, values in quantile_store.items()},
+            np.asarray(datetimes, dtype="datetime64[ns]"),
         )
 
     def _run_conformal_for_series(
@@ -256,8 +281,20 @@ class ConformalExperimentFacade:
             n_jobs=-1,
         )
         mapie.fit(X_calib, y_calib)
+        if hasattr(mapie, "conformity_scores_"):
+            n_samples = len(mapie.conformity_scores_)
+        else:
+            n_samples = len(y_calib)
+        if n_samples <= 1:
+            return None
 
         alpha = 1.0 - self.confidence_level
+        min_alpha = 1.0 / n_samples
+        max_alpha = 1.0 - min_alpha
+        if alpha < min_alpha:
+            alpha = min_alpha
+        elif alpha > max_alpha:
+            alpha = max_alpha
         gap = max(1, self.prediction_length)
 
         y_pred_test = np.zeros(len(y_test), dtype=float)
@@ -323,16 +360,101 @@ class ConformalExperimentFacade:
             Path(self.artifacts_path) / "predictions" / "conformal"
         )
         predictions_dir.mkdir(parents=True, exist_ok=True)
+        self._save_predictions_parquet(model_name=model_name, results=results)
         output_path = (
             predictions_dir
             / f"{self.experiment_name}_{model_name}_conformal.npz"
         )
-        np.savez(
-            output_path,
-            **results,
-            calibration_ratio=np.asarray(self.calibration_ratio, dtype=float),
-            confidence_level=np.asarray(self.confidence_level, dtype=float),
-            gamma=np.asarray(self.gamma, dtype=float),
-        )
-        logger.info("Saved conformal predictions to %s", output_path)
+        try:
+            np.savez(
+                output_path,
+                **results,
+                calibration_ratio=np.asarray(self.calibration_ratio, dtype=float),
+                confidence_level=np.asarray(self.confidence_level, dtype=float),
+                gamma=np.asarray(self.gamma, dtype=float),
+            )
+            logger.info("Saved conformal predictions to %s", output_path)
+        except MemoryError:
+            logger.exception("Not enough memory to save combined npz output")
         return str(output_path)
+
+    def _save_predictions_parquet(
+        self, model_name: str, results: dict[str, np.ndarray]
+    ) -> str:
+        predictions_dir = (
+            Path(self.artifacts_path) / "predictions" / "conformal"
+        )
+        predictions_dir.mkdir(parents=True, exist_ok=True)
+        output_path = (
+            predictions_dir
+            / f"{self.experiment_name}_{model_name}_conformal.parquet"
+        )
+        df = self._build_predictions_dataframe(results)
+        df.to_parquet(output_path, index=False)
+        logger.info("Saved conformal predictions parquet to %s", output_path)
+        return str(output_path)
+
+    def _save_item_predictions(
+        self, model_name: str, item_id: str, results: dict[str, np.ndarray]
+    ) -> None:
+        predictions_dir = (
+            Path(self.artifacts_path) / "predictions" / "conformal" / "items"
+        )
+        predictions_dir.mkdir(parents=True, exist_ok=True)
+        safe_item_id = self._safe_item_id(item_id)
+        parquet_path = (
+            predictions_dir
+            / f"{self.experiment_name}_{model_name}_{safe_item_id}.parquet"
+        )
+        npz_path = (
+            predictions_dir
+            / f"{self.experiment_name}_{model_name}_{safe_item_id}.npz"
+        )
+        df = self._build_predictions_dataframe(results)
+        df.to_parquet(parquet_path, index=False)
+        try:
+            np.savez(
+                npz_path,
+                **results,
+                calibration_ratio=np.asarray(self.calibration_ratio, dtype=float),
+                confidence_level=np.asarray(self.confidence_level, dtype=float),
+                gamma=np.asarray(self.gamma, dtype=float),
+            )
+        except MemoryError:
+            logger.exception("Not enough memory to save item npz output")
+
+    def _build_predictions_dataframe(self, results: dict[str, np.ndarray]) -> pd.DataFrame:
+        data = {
+            "item_id": results.get("item_id", []),
+            "datetime": results.get("datetime", []),
+            "y_true": results.get("y_true", []),
+            "y_pred": results.get("y_pred", []),
+            "y_lower": results.get("y_lower", []),
+            "y_upper": results.get("y_upper", []),
+        }
+        for q in self.quantile_levels:
+            key = f"predicted_p{int(q * 100)}"
+            if key in results:
+                data[key] = results[key]
+        return pd.DataFrame(data)
+
+    def _safe_item_id(self, item_id: str) -> str:
+        safe = item_id.replace("/", "_").replace(" ", "_")
+        return safe.replace(":", "_")
+
+    def _step_datetime(self, forecast_start: Any, step: int) -> pd.Timestamp:
+        if forecast_start is None:
+            return pd.NaT
+        if isinstance(forecast_start, pd.Period):
+            return (forecast_start + step).to_timestamp()
+        if isinstance(forecast_start, pd.Timestamp):
+            return forecast_start + step * pd.tseries.frequencies.to_offset(self.frequency)
+        try:
+            start_period = pd.Period(forecast_start, freq=self.frequency)
+            return (start_period + step).to_timestamp()
+        except (ValueError, TypeError):
+            try:
+                start_ts = pd.Timestamp(forecast_start)
+                return start_ts + step * pd.tseries.frequencies.to_offset(self.frequency)
+            except (ValueError, TypeError):
+                return pd.NaT
