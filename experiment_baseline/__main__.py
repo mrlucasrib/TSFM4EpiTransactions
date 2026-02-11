@@ -20,7 +20,7 @@ from gluonts.transform.feature import LastValueImputation, MissingValueImputatio
 from utils_exp import Args, MLExperimentFacade, get_parser
 
 # Configure logging
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.DEBUG)
 logger = logging.getLogger(__package__)
 from gluonts.ext.statsforecast import (
     AutoARIMAPredictor,

@@ -9,10 +9,7 @@ from typing import TYPE_CHECKING, Any
 from utils_exp.fixed_window_splitter import FixedWindowSplitter
 import mlflow
 from gluonts.dataset.common import FileDataset
-from gluonts.model.evaluation import evaluate_forecasts
-from gluonts.ev.metrics import MASE, MeanWeightedSumQuantileLoss, MSIS, NRMSE, MAE, SMAPE, RMSE, MAPE
 from gluonts.itertools import batcher
-from utils_exp.metrics import R2Score
 from utils_exp.apm import (
     apm_begin_transaction,
     apm_capture_exception,
@@ -21,8 +18,6 @@ from utils_exp.apm import (
     apm_labels,
     apm_span,
 )
-from utils_exp.splitter import TSFMExperimentSplitter
-import numpy as np
 import pandas as pd
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -33,7 +28,6 @@ if TYPE_CHECKING:
     from gluonts.model.predictor import Predictor
     from pandas import DataFrame
 
-import time
 
 logger = logging.getLogger(__name__)
 
@@ -112,27 +106,6 @@ class MLExperimentFacade:
                         context_length=self.context_length,
                         prediction_length=self.prediction_length,
                     )
-            with apm_span("evaluate_disease"):
-                self._evaluate(
-                    forecast,
-                    ts_it,
-                    model_name,
-                    self.experiment_name,
-                    self.context_length,
-                    self.prediction_length,
-                    axis=None,
-                )
-            with apm_span("evaluate_aggregate"):
-                self._evaluate(
-                    forecast,
-                    ts_it,
-                    model_name,
-                    self.experiment_name,
-                    self.context_length,
-                    self.prediction_length,
-                    axis=1,
-                )
-            logger.info("Metrics calculated")
         except Exception:
             result = "failure"
             apm_capture_exception()
@@ -183,46 +156,6 @@ class MLExperimentFacade:
             predictor.predict(test_data.input, num_samples=num_samples),
             test_data,
         )
-
-    def _evaluate(self, forecasts, ts, model_name: str, disease_code: str, contex_length: int, prediction_length: int, axis=None) -> str:
-        result_rows = []
-        logger.info(f"Evaluating forecasts")
-        with warnings.catch_warnings(record=True) as caught_warnings:
-            warnings.simplefilter("always", RuntimeWarning)
-            metrics = (
-                evaluate_forecasts(
-                    forecasts,
-                    test_data=ts,
-                    metrics=[
-                        MASE(),
-                        MeanWeightedSumQuantileLoss(np.arange(0.1, 1.0, 0.1)),
-                        MSIS(),
-                        NRMSE(forecast_type="0.5"),
-                        R2Score(forecast_type="0.5"),
-                        MAE(), SMAPE(), RMSE(), MAPE()
-                    ],
-                    axis=axis,
-                )
-            )
-        for warning in caught_warnings:
-            if issubclass(warning.category, RuntimeWarning):
-                warning_message = f"RuntimeWarning during evaluation: {warning.message}"
-                logger.warning(warning_message)
-                apm_capture_message(warning_message, level="warning")
-        metrics["Model"] = model_name
-        metrics["Disease"] = disease_code
-        metrics["Context"] = contex_length
-        metrics["Prediction"] = prediction_length
-        metrics = metrics.rename(
-            columns={"MASE[0.5]": "MASE", "mean_weighted_sum_quantile_loss": "CPRS", "NRMSE[0.5]": "NRMSE", "R2[0.5]": "R2"}
-        )
-        if axis is not None:
-            metrics.reset_index(inplace=True)
-            metrics.rename(columns={"level_0": "item_id", "level_1": "forecast_start"}, inplace=True)
-        sufix = "agg" if axis is None else "per_window"
-        path = f"{self.artifacts_path}/metric_{sufix}.csv"
-        metrics.to_csv(path, mode='a', index=False, header=not os.path.exists(path))
-        return path
 
     def _save_predictions(
         self,
