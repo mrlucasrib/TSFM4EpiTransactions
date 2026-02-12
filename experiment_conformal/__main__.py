@@ -7,31 +7,29 @@ from experiment_conformal.conformal_facade import ConformalExperimentFacade
 from experiment_conformal.predictor_loader import PredictorBuildArgs, build_predictor
 from utils_exp import Args, get_parser
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.DEBUG)
 logger = logging.getLogger(__name__)
 
 
 def _load_predictor(args: Args) -> Predictor:
-    if args.predictor_module:
-        build_args = PredictorBuildArgs(
-            model_name=args.model_name,
-            model_path=args.model_path,
-            prediction_length=args.prediction_length,
-            context_length=args.context_length,
-            num_samples=args.num_samples,
-            batch_size=args.batch_size,
-            frequency=args.frequency,
-            patch_size=args.patch_size,
-            predict_batches_jointly=args.predict_batches_jointly,
-            mode=args.mode,
-            use_kv_cache=args.use_kv_cache,
-            future_token=args.future_token,
-            confidence_level=args.confidence_level,
-            calibration_ratio=args.calibration_ratio,
-            gamma=args.gamma,
-        )
-        return build_predictor(args.predictor_module, build_args)
-    return Predictor.deserialize(Path(args.model_path))
+    build_args = PredictorBuildArgs(
+        model_name=args.model_name,
+        model_path=args.model_path,
+        prediction_length=args.prediction_length,
+        context_length=args.context_length,
+        num_samples=args.num_samples,
+        batch_size=args.batch_size,
+        frequency=args.frequency,
+        patch_size=args.patch_size,
+        predict_batches_jointly=args.predict_batches_jointly,
+        mode=args.mode,
+        use_kv_cache=args.use_kv_cache,
+        future_token=args.future_token,
+        confidence_level=args.confidence_level,
+        calibration_ratio=args.calibration_ratio,
+        gamma=args.gamma,
+    )
+    return build_predictor(args.predictor_module, build_args)
 
 
 def main() -> None:

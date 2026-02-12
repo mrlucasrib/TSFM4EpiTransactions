@@ -11,6 +11,7 @@ from mapie.regression import MapieTimeSeriesRegressor
 from sklearn.base import BaseEstimator, RegressorMixin
 
 from utils_exp.fixed_window_splitter import FixedWindowSplitter
+import pickle
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +89,17 @@ class ConformalExperimentFacade:
             num_samples=num_samples,
         )
         forecasts = list(forecast_it)
-
+        test_data_save = list(test_data.input) if hasattr(test_data, "input") else test_data
+        forecasts_path = Path(self.artifacts_path) / "predictions" / "conformal" / f"{self.experiment_name}_{model_name}_forecasts.pkl"
+        test_data_save_path = Path(self.artifacts_path) / "predictions" / "conformal" / f"{self.experiment_name}_{model_name}_test_data.pkl"
+        test_data_save_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(test_data_save_path, "wb") as f:
+            pickle.dump(test_data_save, f)
+        forecasts_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(forecasts_path, "wb") as f:
+            pickle.dump(forecasts, f)
+        
+        logger.info("Saved forecasts to %s", forecasts_path)
         (
             y_true_all,
             y_pred_all,

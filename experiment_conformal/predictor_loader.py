@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from typing import Callable
 
 
@@ -68,7 +69,7 @@ def _build_baseline(args: PredictorBuildArgs):
     )
     from gluonts.time_feature import get_seasonality
 
-    season_length = get_seasonality(args.frequency)
+    season_length = get_seasonality("M")
     matching_models = {
         "naive": NaivePredictor,
         "seasonal_naive": SeasonalNaivePredictor,
@@ -87,7 +88,9 @@ def _build_baseline(args: PredictorBuildArgs):
         predictor_args["season_length"] = season_length
     if args.model_name == "auto_ets":
         predictor_args["model"] = "AZN"
-    return selected_model(**predictor_args)
+    predictor = selected_model(**predictor_args)
+    logging.info("Predictor: %s", selected_model.__name__, extra={"args": predictor_args, "predictor": predictor})
+    return predictor
 
 
 def _build_chronos(args: PredictorBuildArgs):

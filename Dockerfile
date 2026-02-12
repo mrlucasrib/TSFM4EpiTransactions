@@ -40,7 +40,7 @@ COPY --from=builder /packages /usr/local/lib/python3.10/site-packages
 
 RUN --mount=type=cache,target=/root/.cache/pip \ 
     python3 -m pip install --upgrade pip==24.3.1 && \
-    python3 -m pip install stackprinter mapie==0.9.2
+    python3 -m pip install stackprinter mapie==1.3.0
 
 
 ENV MLFLOW_TRACKING_URI=/artifacts/mlruns
