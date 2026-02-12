@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from gluonts.dataset.common import FileDataset
-from mapie.regression import MapieTimeSeriesRegressor
+from mapie.regression import TimeSeriesRegressor
 from sklearn.base import BaseEstimator, RegressorMixin
 
 from utils_exp.fixed_window_splitter import FixedWindowSplitter
@@ -43,7 +43,7 @@ class ConformalExperimentFacade:
         context_length: int,
         frequency: str,
         calibration_ratio: float = 0.2,
-        confidence_level: float = 0.9,
+        alpha: float = 0.1,
         gamma: float = 0.05,
         quantile_levels: list[float] | None = None,
     ) -> None:
@@ -53,7 +53,7 @@ class ConformalExperimentFacade:
         self.context_length = context_length
         self.frequency = frequency
         self.calibration_ratio = calibration_ratio
-        self.confidence_level = confidence_level
+        self.alpha = alpha
         self.gamma = gamma
         self.quantile_levels = quantile_levels or [
             0.1,
@@ -126,6 +126,8 @@ class ConformalExperimentFacade:
             "y_pred": [],
             "y_lower": [],
             "y_upper": [],
+            "alpha_used": [],
+            "confidence_level_used": [],
             "window_index": [],
             "horizon_step": [],
         }
@@ -142,18 +144,21 @@ class ConformalExperimentFacade:
                 series_y_true = series_y_true[finite_mask]
                 series_y_pred = series_y_pred[finite_mask]
             series = self._run_conformal_for_series(
+                item_id=item_id,
                 y_true=series_y_true,
                 y_pred=series_y_pred,
             )
             if series is None:
                 continue
-            split_idx, y_test, y_pred_test, y_lower, y_upper = series
+            split_idx, y_test, y_pred_test, y_lower, y_upper, alpha_used, conf_used = series
             results_by_item["item_id"].extend([item_id] * len(y_test))
             results_by_item["datetime"].append(datetimes[series_indices][split_idx:])
             results_by_item["y_true"].append(y_test)
             results_by_item["y_pred"].append(y_pred_test)
             results_by_item["y_lower"].append(y_lower)
             results_by_item["y_upper"].append(y_upper)
+            results_by_item["alpha_used"].append(np.full(len(y_test), alpha_used))
+            results_by_item["confidence_level_used"].append(np.full(len(y_test), conf_used))
             results_by_item["window_index"].append(window_index[series_indices][split_idx:])
             results_by_item["horizon_step"].append(horizon_step[series_indices][split_idx:])
             for key, values in quantile_map.items():
@@ -167,6 +172,8 @@ class ConformalExperimentFacade:
                     "y_pred": y_pred_test,
                     "y_lower": y_lower,
                     "y_upper": y_upper,
+                    "alpha_used": np.full(len(y_test), alpha_used),
+                    "confidence_level_used": np.full(len(y_test), conf_used),
                     "window_index": window_index[series_indices][split_idx:],
                     "horizon_step": horizon_step[series_indices][split_idx:],
                 }
@@ -181,6 +188,8 @@ class ConformalExperimentFacade:
             "y_pred": np.concatenate(results_by_item["y_pred"]) if results_by_item["y_pred"] else np.array([]),
             "y_lower": np.concatenate(results_by_item["y_lower"]) if results_by_item["y_lower"] else np.array([]),
             "y_upper": np.concatenate(results_by_item["y_upper"]) if results_by_item["y_upper"] else np.array([]),
+            "alpha_used": np.concatenate(results_by_item["alpha_used"]) if results_by_item["alpha_used"] else np.array([]),
+            "confidence_level_used": np.concatenate(results_by_item["confidence_level_used"]) if results_by_item["confidence_level_used"] else np.array([]),
             "window_index": np.concatenate(results_by_item["window_index"]) if results_by_item["window_index"] else np.array([]),
             "horizon_step": np.concatenate(results_by_item["horizon_step"]) if results_by_item["horizon_step"] else np.array([]),
         }
@@ -270,9 +279,10 @@ class ConformalExperimentFacade:
 
     def _run_conformal_for_series(
         self,
+        item_id: str,
         y_true: np.ndarray,
         y_pred: np.ndarray,
-    ) -> tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    ) -> tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float] | None:
         if len(y_true) == 0:
             return None
 
@@ -285,12 +295,13 @@ class ConformalExperimentFacade:
         X_test, y_test = X_all[split_idx:], y_true[split_idx:]
 
         estimator = PrefitPredictionRegressor(y_pred)
-        mapie = MapieTimeSeriesRegressor(
-            estimator,
+        mapie = TimeSeriesRegressor(
+            estimator=estimator,
             method="aci",
-            cv=None,
+            cv="prefit",
             n_jobs=-1,
         )
+        # MAPIE v1.3.0 prefit workflow: use calibration split to compute conformity
         mapie.fit(X_calib, y_calib)
         if hasattr(mapie, "conformity_scores_"):
             n_samples = len(mapie.conformity_scores_)
@@ -299,13 +310,8 @@ class ConformalExperimentFacade:
         if n_samples <= 1:
             return None
 
-        alpha = 1.0 - self.confidence_level
-        min_alpha = 1.0 / n_samples
-        max_alpha = 1.0 - min_alpha
-        if alpha < min_alpha:
-            alpha = min_alpha
-        elif alpha > max_alpha:
-            alpha = max_alpha
+        alpha = self._clamp_alpha(n_samples, item_id)
+        conf_level = 1.0 - alpha
         gap = max(1, self.prediction_length)
 
         y_pred_test = np.zeros(len(y_test), dtype=float)
@@ -315,8 +321,8 @@ class ConformalExperimentFacade:
         init_end = min(gap, len(X_test))
         init_pred, init_pis = mapie.predict(
             X_test[:init_end],
-            alpha=alpha,
             ensemble=True,
+            confidence_level=conf_level,
             optimize_beta=True,
             allow_infinite_bounds=False,
         )
@@ -327,16 +333,18 @@ class ConformalExperimentFacade:
         for step in range(init_end, len(X_test), gap):
             end = min(step + gap, len(X_test))
             prev_start = max(0, step - gap)
-            mapie.partial_fit(X_test[prev_start:step], y_test[prev_start:step])
+            mapie.update(X_test[prev_start:step], y_test[prev_start:step])
             mapie.adapt_conformal_inference(
                 X_test[prev_start:step],
                 y_test[prev_start:step],
                 gamma=self.gamma,
+                confidence_level=conf_level,
+                optimize_beta=True,
             )
             step_pred, step_pis = mapie.predict(
                 X_test[step:end],
-                alpha=alpha,
                 ensemble=True,
+                confidence_level=conf_level,
                 optimize_beta=True,
                 allow_infinite_bounds=False,
             )
@@ -344,7 +352,7 @@ class ConformalExperimentFacade:
                 self._unpack_mapie_outputs(step_pred, step_pis)
             )
 
-        return split_idx, y_test, y_pred_test, y_lower, y_upper
+        return split_idx, y_test, y_pred_test, y_lower, y_upper, alpha, conf_level
 
     def _unpack_mapie_outputs(
         self, y_pred: np.ndarray, y_pis: np.ndarray
@@ -381,7 +389,8 @@ class ConformalExperimentFacade:
                 output_path,
                 **results,
                 calibration_ratio=np.asarray(self.calibration_ratio, dtype=float),
-                confidence_level=np.asarray(self.confidence_level, dtype=float),
+                alpha_requested=np.asarray(self.alpha, dtype=float),
+                confidence_level_requested=np.asarray(1.0 - self.alpha, dtype=float),
                 gamma=np.asarray(self.gamma, dtype=float),
             )
             logger.info("Saved conformal predictions to %s", output_path)
@@ -428,7 +437,8 @@ class ConformalExperimentFacade:
                 npz_path,
                 **results,
                 calibration_ratio=np.asarray(self.calibration_ratio, dtype=float),
-                confidence_level=np.asarray(self.confidence_level, dtype=float),
+                alpha_requested=np.asarray(self.alpha, dtype=float),
+                confidence_level_requested=np.asarray(1.0 - self.alpha, dtype=float),
                 gamma=np.asarray(self.gamma, dtype=float),
             )
         except MemoryError:
@@ -442,6 +452,8 @@ class ConformalExperimentFacade:
             "y_pred": results.get("y_pred", []),
             "y_lower": results.get("y_lower", []),
             "y_upper": results.get("y_upper", []),
+            "alpha_used": results.get("alpha_used", []),
+            "confidence_level_used": results.get("confidence_level_used", []),
         }
         for q in self.quantile_levels:
             key = f"predicted_p{int(q * 100)}"
@@ -469,3 +481,27 @@ class ConformalExperimentFacade:
                 return start_ts + step * pd.tseries.frequencies.to_offset(self.frequency)
             except (ValueError, TypeError):
                 return pd.NaT
+
+    def _clamp_alpha(self, n_samples: int, item_id: str) -> float:
+        min_alpha = 1.0 / n_samples
+        max_alpha = 1.0 - min_alpha
+        alpha = float(self.alpha)
+        if alpha < min_alpha:
+            logger.warning(
+                "Alpha clamped for item_id=%s: requested=%s adjusted=%s (n=%s)",
+                item_id,
+                alpha,
+                min_alpha,
+                n_samples,
+            )
+            return min_alpha
+        if alpha > max_alpha:
+            logger.warning(
+                "Alpha clamped for item_id=%s: requested=%s adjusted=%s (n=%s)",
+                item_id,
+                alpha,
+                max_alpha,
+                n_samples,
+            )
+            return max_alpha
+        return alpha

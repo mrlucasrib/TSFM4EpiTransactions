@@ -26,7 +26,7 @@ class PredictorBuildArgs:
     mode: str
     use_kv_cache: bool
     future_token: int
-    confidence_level: float
+    alpha: float
     calibration_ratio: float
     gamma: float
 
@@ -89,7 +89,6 @@ def _build_baseline(args: PredictorBuildArgs):
     if args.model_name == "auto_ets":
         predictor_args["model"] = "AZN"
     predictor = selected_model(**predictor_args)
-    logging.info("Predictor: %s", selected_model.__name__, extra={"args": predictor_args, "predictor": predictor})
     return predictor
 
 

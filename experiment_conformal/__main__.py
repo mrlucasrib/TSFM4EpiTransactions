@@ -25,7 +25,7 @@ def _load_predictor(args: Args) -> Predictor:
         mode=args.mode,
         use_kv_cache=args.use_kv_cache,
         future_token=args.future_token,
-        confidence_level=args.confidence_level,
+        alpha=args.alpha,
         calibration_ratio=args.calibration_ratio,
         gamma=args.gamma,
     )
@@ -47,10 +47,10 @@ def main() -> None:
         help="Fraction of data for conformal calibration",
     )
     parser.add_argument(
-        "--confidence_level",
+        "--alpha",
         type=float,
-        default=0.9,
-        help="Confidence level for conformal intervals",
+        default=0.1,
+        help="Miscoverage level (alpha) for conformal intervals",
     )
     parser.add_argument(
         "--gamma",
@@ -96,7 +96,7 @@ def main() -> None:
         context_length=args.context_length,
         frequency=args.frequency,
         calibration_ratio=args.calibration_ratio,
-        confidence_level=args.confidence_level,
+        alpha=args.alpha,
         gamma=args.gamma,
     )
 
