@@ -43,7 +43,7 @@ def main() -> None:
     parser.add_argument(
         "--calibration_ratio",
         type=float,
-        default=0.2,
+        default=0.3,
         help="Fraction of data for conformal calibration",
     )
     parser.add_argument(
@@ -57,6 +57,11 @@ def main() -> None:
         type=float,
         default=0.05,
         help="Adaptive conformal learning rate",
+    )
+    parser.add_argument(
+        "--save_checkpoints",
+        action="store_true",
+        help="Save pickle checkpoints with flattened arrays",
     )
     parser.add_argument(
         "--patch_size",
@@ -108,6 +113,7 @@ def main() -> None:
         predictor=predictor,
         num_samples=args.num_samples,
         save_predictions=args.save_predictions,
+        save_checkpoints=args.save_checkpoints,
     )
 
 

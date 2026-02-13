@@ -19,7 +19,8 @@
 		"ghcr.io/devcontainers/features/docker-outside-of-docker:1": {}
 	},
 	"mounts": [
-		"source=/home/${localEnv:USER},target=/home/${localEnv:USER},type=bind"
+		"source=/home/${localEnv:USER},target=/home/${localEnv:USER},type=bind",
+		"source=/media/work/${localEnv:USER}/GitProjects/Ribeiro2026,target=/workspaces/Ribeiro2026,type=bind"
 	],
 	// Use 'forwardPorts' to make a list of ports inside the container available locally.
 	// "forwardPorts": [],
