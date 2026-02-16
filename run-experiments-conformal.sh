@@ -20,60 +20,32 @@ if [ -z "${data_path}" ]; then
     mkdir -p ${data_path}
 fi
 if [ -z "${logs_trace_dir}" ]; then
-    logs_trace_dir="/home/lucasribeiro/TSACP/logs_traces"
+    logs_trace_dir="/home/lucasribeiro/TSACP/logs_traces_conformal"
     mkdir -p ${logs_trace_dir}
 fi
 
-data_path="/home/lucasribeiro/data/processed_gluonts_w"
-logs_trace_dir="/media/work/lucasribeiro/GitProjects/Ribeiro2026/logs_traces"
-local_artifacts="/home/lucasribeiro/artifacts"
-
 # List of parquet files
 files=(
-"CHAGBR"
-"CHIKBR"
-"COQUBR"
-"DERMBR"
-"ESQUBR"
-"EXANBR"
-"FMACBR"
-"FTIFBR"
-"HANSBR"
-"HEPABR"
-"LEIVBR"
-"LERBR"
-"LERDBR"
-"LTANBR"
-"MALABR"
-"MENIBR"
-"NTRABR"
-"PFANBR"
-"PNEUBR"
-"SDTABR"
-"SIFABR"
-"SIFCBR"
-"SIFGBR"
-"TOXCBR"
-"TOXGBR"
-"TRACBR"
-"VARCBR"
-"ZIKABR"
-"DENGBR"
+CHAGBR EXANBR LEIVBR NTRABR SIFCBR  VARCBR
+CHIKBR FMACBR LERDBR PFANBR SIFGBR  ZIKABR
+COQUBR FTIFBR LTANBR PNEUBR TOXCBR
+DERMBR HANSBR MALABR SDTABR TOXGBR
+ESQUBR HEPABR MENIBR SIFABR TRACBR
 )
 
 # Define models and their configurations
 declare -A models
 models=(
-    # ["lagllama"]="lagllama /models/lag-llama.ckpt"
-    # ["auto_arima"]="baseline not-used"
-    # ["naive"]="baseline not-used"
-    # ["auto_ets"]="baseline not-used"
-    # ["auto_theta"]="baseline not-used"
-    # ["tinytimemixer-r1"]="ttms granite-timeseries-ttm-r1"
-    # ["timesfm-1.0"]="timesfm timesfm-1.0"
-    # ["moirai-base"]="moirai moirai-1.1-R-base"
-    # ["moirai-moe-base"]="moirai moirai-moe-1.0-R-base"
-    ["chronos-t5-base"]="chronos chronos-t5-base"
+    ["lagllama"]="lagllama /models/lag-llama.ckpt"
+   ["auto_arima"]="baseline not-used"
+   ["naive"]="baseline not-used"
+   ["auto_ets"]="baseline not-used"
+    ["auto_theta"]="baseline not-used"
+    ["tinytimemixer-r1"]="ttms granite-timeseries-ttm-r1"
+    ["timesfm-1.0"]="timesfm timesfm-1.0"
+    ["moirai-base"]="moirai moirai-1.1-R-base"
+    ["moirai-moe-base"]="moirai moirai-moe-1.0-R-base"
+    # ["chronos-t5-base"]="chronos chronos-t5-base"
 )
 
 # Get model keys, store in variable and sort them
@@ -107,30 +79,57 @@ for model_key in "${model_keys[@]}"; do
     for i in {1}; do
         for pair in "${context_prediction_pairs[@]}"; do
             read -r context_length prediction_length <<< "$pair"
-            
+            # Check if conformal prediction artifact already exists
+            conformal_file="${local_artifacts}/predictions/conformal/${file}_${model_key}_ctx${context_length}_pred${prediction_length}_conformal.parquet"
+            if [ -f "$conformal_file" ]; then
+                echo "Skipping $file with $model_key (context_length=$context_length, prediction_length=$prediction_length) - artifact already exists"
+                continue
+            fi
             # Loop through each file
             for file in "${files[@]}"; do
-            echo "Processing $file with $model_key (context_length=$context_length, prediction_length=$prediction_length)..." | tee -a "${logs_trace_dir}/errors_${model_key}_${file}.txt" | tee /dev/stdout
-            docker run --gpus all -v ${data_path}:/data \
-                    -v ${local_artifacts}:/artifacts \
-                    -e PYTHONUNBUFFERED=1 \
-                    -e LOG_LEVEL='DEBUG' \
-                    --entrypoint python \
-                    ${model_name}:lucas-cp \
-                    -m experiment_conformal \
-                    --experiment_name "${file}" \
-                    --artifacts_path "/artifacts" \
-                    --prediction_length "$prediction_length" \
-                    --context_length "$context_length" \
-                    --model_name "$model_key" \
-                    --data_path "/data/${file}.parquet" \
-                    --num_samples 20 \
-                    --frequency "W" \
-                    --model_path "$model_path" \
-                    --predictor_module "experiment_${model_name}" \
-                    2>"${logs_trace_dir}/errors_${model_key}_${file}.txt" \
-                    1>"${logs_trace_dir}/stdout_${model_key}_${file}.txt" # || true
-                echo "Completed $file with $model_key (context_length=$context_length, prediction_length=$prediction_length)"
+                echo "Processing $file with $model_key (context_length=$context_length, prediction_length=$prediction_length)..." | tee -a "${logs_trace_dir}/errors_${model_key}_${file}.txt" | tee /dev/stdout
+                
+                max_retries=3
+                retry_count=0
+                success=false
+                
+                while [ $retry_count -lt $max_retries ] && [ "$success" = false ]; do
+                    set +e
+                    docker run --gpus all -v ${data_path}:/data \
+                            -v ${local_artifacts}:/artifacts \
+                            -e PYTHONUNBUFFERED=1 \
+                            -e LOG_LEVEL='DEBUG' \
+                            --entrypoint python \
+                            ${model_name}:lucas-cp \
+                            -m experiment_conformal \
+                            --experiment_name "${file}" \
+                            --artifacts_path "/artifacts" \
+                            --prediction_length "$prediction_length" \
+                            --context_length "$context_length" \
+                            --model_name "$model_key" \
+                            --data_path "/data/${file}.parquet" \
+                            --num_samples 20 \
+                            --frequency "W" \
+                            --model_path "$model_path" \
+                            --predictor_module "experiment_${model_name}" \
+                            2>"${logs_trace_dir}/errors_${model_key}_${file}.txt" \
+                            1>"${logs_trace_dir}/stdout_${model_key}_${file}.txt"
+                    set -e
+                    
+                    exit_code=$?
+                    if [ $exit_code -eq 0 ]; then
+                        success=true
+                        echo "Completed $file with $model_key (context_length=$context_length, prediction_length=$prediction_length)"
+                    else
+                        retry_count=$((retry_count + 1))
+                        if [ $retry_count -lt $max_retries ]; then
+                            echo "Container failed with exit code $exit_code. Retry $retry_count/$((max_retries - 1))..."
+                            sleep 5
+                        else
+                            echo "Container failed after $max_retries attempts with exit code $exit_code"
+                        fi
+                    fi
+                done
                 echo "-------------------"
             done
         done

@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 from typing import Any
-from datetime import datetime
 
 import numpy as np
 import pandas as pd
@@ -82,37 +81,33 @@ class ConformalExperimentFacade:
         predictor: Any,
         num_samples: int,
         save_predictions: bool = True,
-        save_checkpoints: bool = True,
+        dataset_id: str | None = None,
     ) -> dict[str, np.ndarray]:
         logger.info("Starting conformal run for %s", model_name)
-        forecast_it, test_data = self._make_evaluation_predictions(
-            predictor=predictor,
-            dataset=dataset,
-            num_samples=num_samples,
-        )
-        forecasts = list(forecast_it)
-        forecasts_path = Path(self.artifacts_path) / "predictions" / "conformal" / f"{self.experiment_name}_{model_name}_forecasts.pkl"
-        forecasts_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(forecasts_path, "wb") as f:
-            pickle.dump(forecasts, f)
-        
-        logger.info("Saved forecasts to %s", forecasts_path)
-        (
-            y_true_all,
-            y_pred_all,
-            window_index,
-            horizon_step,
-            item_ids,
-            quantile_map,
-            datetimes,
-        ) = self._flatten_predictions(
-            forecasts=forecasts,
-            test_data=test_data,
-        )
+        cached = self._load_flattened_predictions(model_name=model_name, dataset_id=dataset_id)
+        if cached is None:
+            forecast_it, test_data = self._make_evaluation_predictions(
+                predictor=predictor,
+                dataset=dataset,
+                num_samples=num_samples,
+            )
+            forecasts = list(forecast_it)
 
-        if save_checkpoints:
-            self._save_checkpoint(
+            (
+                y_true_all,
+                y_pred_all,
+                window_index,
+                horizon_step,
+                item_ids,
+                quantile_map,
+                datetimes,
+            ) = self._flatten_predictions(
+                forecasts=forecasts,
+                test_data=test_data,
+            )
+            self._save_flattened_predictions(
                 model_name=model_name,
+                dataset_id=dataset_id,
                 y_true=y_true_all,
                 y_pred=y_pred_all,
                 window_index=window_index,
@@ -121,6 +116,16 @@ class ConformalExperimentFacade:
                 quantile_map=quantile_map,
                 datetimes=datetimes,
             )
+        else:
+            (
+                y_true_all,
+                y_pred_all,
+                window_index,
+                horizon_step,
+                item_ids,
+                quantile_map,
+                datetimes,
+            ) = cached
 
         if len(y_true_all) == 0:
             raise ValueError("No predictions available for conformal calibration.")
@@ -143,10 +148,6 @@ class ConformalExperimentFacade:
         for key in quantile_map:
             results_by_item[key] = []
 
-        fallback_lower_key, fallback_upper_key, fallback_alpha = self._select_fallback_interval_keys(
-            quantile_map
-        )
-
         for item_id, indices in indices_by_item.items():
             series_indices = np.asarray(indices, dtype=int)
             series_y_true = y_true_all[series_indices]
@@ -162,23 +163,8 @@ class ConformalExperimentFacade:
                 y_pred=series_y_pred,
             )
             if series is None:
-                split_idx = max(1, int(len(series_y_true) * self.calibration_ratio))
-                if split_idx >= len(series_y_true):
-                    continue
-                y_test = series_y_true[split_idx:]
-                y_pred_test = series_y_pred[split_idx:]
-                if fallback_lower_key and fallback_upper_key:
-                    y_lower = quantile_map[fallback_lower_key][series_indices][split_idx:]
-                    y_upper = quantile_map[fallback_upper_key][series_indices][split_idx:]
-                    alpha_used = fallback_alpha
-                    conf_used = 1.0 - fallback_alpha
-                else:
-                    y_lower = y_pred_test.copy()
-                    y_upper = y_pred_test.copy()
-                    alpha_used = self.alpha
-                    conf_used = 1.0 - self.alpha
-            else:
-                split_idx, y_test, y_pred_test, y_lower, y_upper, alpha_used, conf_used = series
+                continue
+            split_idx, y_test, y_pred_test, y_lower, y_upper, alpha_used, conf_used = series
             results_by_item["item_id"].extend([item_id] * len(y_test))
             results_by_item["datetime"].append(datetimes[series_indices][split_idx:])
             results_by_item["y_true"].append(y_test)
@@ -230,43 +216,6 @@ class ConformalExperimentFacade:
             self._save_predictions(model_name=model_name, results=result)
 
         return result
-
-    def _save_checkpoint(
-        self,
-        model_name: str,
-        y_true: np.ndarray,
-        y_pred: np.ndarray,
-        window_index: np.ndarray,
-        horizon_step: np.ndarray,
-        item_ids: np.ndarray,
-        quantile_map: dict[str, np.ndarray],
-        datetimes: np.ndarray,
-    ) -> None:
-        checkpoints_dir = Path(self.artifacts_path) / "predictions" / "conformal" / "checkpoints"
-        checkpoints_dir.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "experiment_name": self.experiment_name,
-            "model_name": model_name,
-            "prediction_length": self.prediction_length,
-            "context_length": self.context_length,
-            "frequency": self.frequency,
-            "calibration_ratio": self.calibration_ratio,
-            "alpha": self.alpha,
-            "gamma": self.gamma,
-            "quantile_levels": self.quantile_levels,
-            "saved_at": datetime.utcnow().isoformat() + "Z",
-            "y_true": y_true,
-            "y_pred": y_pred,
-            "window_index": window_index,
-            "horizon_step": horizon_step,
-            "item_ids": item_ids,
-            "datetimes": datetimes,
-            "quantile_map": quantile_map,
-        }
-        output_path = checkpoints_dir / f"{self.experiment_name}_{model_name}_flattened.pkl"
-        with open(output_path, "wb") as f:
-            pickle.dump(payload, f)
-        logger.info("Saved checkpoint to %s", output_path)
 
     def _make_evaluation_predictions(
         self,
@@ -342,6 +291,78 @@ class ConformalExperimentFacade:
             np.asarray(datetimes, dtype="datetime64[ns]"),
         )
 
+    def _flattened_predictions_path(self, model_name: str) -> Path:
+        return (
+            Path(self.artifacts_path)
+            / "predictions"
+            / "conformal"
+            / "flattened"
+            / f"{self.experiment_name}_{model_name}_{self._run_tag()}_flattened.pkl"
+        )
+
+    def _save_flattened_predictions(
+        self,
+        model_name: str,
+        dataset_id: str | None,
+        y_true: np.ndarray,
+        y_pred: np.ndarray,
+        window_index: np.ndarray,
+        horizon_step: np.ndarray,
+        item_ids: np.ndarray,
+        quantile_map: dict[str, np.ndarray],
+        datetimes: np.ndarray,
+    ) -> None:
+        output_path = self._flattened_predictions_path(model_name)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "dataset_id": dataset_id,
+            "frequency": self.frequency,
+            "y_true": y_true,
+            "y_pred": y_pred,
+            "window_index": window_index,
+            "horizon_step": horizon_step,
+            "item_ids": item_ids,
+            "quantile_map": quantile_map,
+            "datetimes": datetimes,
+        }
+        with open(output_path, "wb") as f:
+            pickle.dump(payload, f)
+        logger.info("Saved flattened predictions to %s", output_path)
+
+    def _load_flattened_predictions(
+        self, model_name: str, dataset_id: str | None
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        dict[str, np.ndarray],
+        np.ndarray,
+    ] | None:
+        input_path = self._flattened_predictions_path(model_name)
+        if not input_path.exists():
+            return None
+        try:
+            with open(input_path, "rb") as f:
+                payload = pickle.load(f)
+            cached_dataset = payload.get("dataset_id")
+            if dataset_id is not None and cached_dataset != dataset_id:
+                logger.info("Flattened cache dataset mismatch; ignoring %s", input_path)
+                return None
+            return (
+                payload.get("y_true", np.array([])),
+                payload.get("y_pred", np.array([])),
+                payload.get("window_index", np.array([])),
+                payload.get("horizon_step", np.array([])),
+                payload.get("item_ids", np.array([], dtype=object)),
+                payload.get("quantile_map", {}),
+                payload.get("datetimes", np.array([])),
+            )
+        except Exception:
+            logger.exception("Failed to load flattened predictions from %s", input_path)
+            return None
+
     def _run_conformal_for_series(
         self,
         item_id: str,
@@ -354,12 +375,6 @@ class ConformalExperimentFacade:
         split_idx = max(1, int(len(y_true) * self.calibration_ratio))
         if split_idx >= len(y_true):
             return None
-
-        # If alpha requires more calibration samples, increase split_idx when possible.
-        alpha_target = float(self.alpha)
-        required_samples = int(np.floor(max(1.0 / alpha_target, 1.0 / (1.0 - alpha_target))) + 1)
-        if required_samples > split_idx and required_samples < len(y_true):
-            split_idx = required_samples
 
         X_all = np.arange(len(y_true), dtype=int).reshape(-1, 1)
         X_calib, y_calib = X_all[:split_idx], y_true[:split_idx]
@@ -394,114 +409,60 @@ class ConformalExperimentFacade:
                         )
             return int(n)
 
-        n_samples = _effective_samples()
-        if n_samples <= 1:
-            return None
+        def _min_required(alpha_value: float, n_eff: int) -> int:
+            eps = 1e-6
+            alpha_value = min(max(alpha_value, eps), 1.0 - eps)
+            required = max(1.0 / alpha_value, 1.0 / (1.0 - alpha_value))
+            return int(np.floor(required + 1.0))
 
-        required_samples = int(
-            np.floor(max(1.0 / self.alpha, 1.0 / (1.0 - self.alpha))) + 1
-        )
-        if n_samples < required_samples and split_idx < required_samples < len(y_true):
-            split_idx = required_samples
-            X_calib, y_calib = X_all[:split_idx], y_true[:split_idx]
-            X_test, y_test = X_all[split_idx:], y_true[split_idx:]
-            mapie.fit(X_calib, y_calib)
-            n_samples = _effective_samples()
-            if n_samples <= 1:
-                return None
+        alpha_t = float(self.alpha)
+        outputs: list[tuple[int, float, float, float]] = []
 
-        alpha = self._clamp_alpha(n_samples, item_id)
-        min_alpha = (1.0 / n_samples) + 1e-6
-        if alpha < min_alpha:
-            alpha = min_alpha
-        conf_level = 1.0 - alpha
-        gap = max(1, self.prediction_length)
-
-        y_pred_test = np.zeros(len(y_test), dtype=float)
-        y_lower = np.zeros(len(y_test), dtype=float)
-        y_upper = np.zeros(len(y_test), dtype=float)
-
-        init_end = min(gap, len(X_test))
-        try:
-            init_pred, init_pis = mapie.predict(
-                X_test[:init_end],
-                ensemble=True,
-                confidence_level=conf_level,
-                optimize_beta=True,
-                allow_infinite_bounds=False,
-            )
-        except ValueError:
-            n_samples = _effective_samples()
-            if n_samples <= 1:
-                return None
-            alpha = self._clamp_alpha(n_samples, item_id)
-            min_alpha = (1.0 / n_samples) + 1e-6
-            if alpha < min_alpha:
-                alpha = min_alpha
-            conf_level = 1.0 - alpha
-            try:
-                init_pred, init_pis = mapie.predict(
-                    X_test[:init_end],
-                    ensemble=True,
-                    confidence_level=conf_level,
-                    optimize_beta=True,
-                    allow_infinite_bounds=False,
-                )
-            except ValueError:
-                return None
-        y_pred_test[:init_end], y_lower[:init_end], y_upper[:init_end] = (
-            self._unpack_mapie_outputs(init_pred, init_pis)
-        )
-
-        for step in range(init_end, len(X_test), gap):
-            end = min(step + gap, len(X_test))
-            prev_start = max(0, step - gap)
-            update_X = X_test[prev_start:step]
-            update_y = y_test[prev_start:step]
-            if len(update_X) > len(X_calib):
-                update_X = update_X[-len(X_calib):]
-                update_y = update_y[-len(X_calib):]
-            if len(update_X) == 0:
+        for idx in range(len(X_test)):
+            n_eff = _effective_samples()
+            required = _min_required(alpha_t, n_eff)
+            if n_eff < required:
+                # Delay prediction until calibration is sufficient.
+                mapie.update(X_test[idx : idx + 1], y_test[idx : idx + 1])
                 continue
-            try:
-                mapie.update(update_X, update_y)
-                try:
-                    mapie.adapt_conformal_inference(
-                        update_X,
-                        update_y,
-                        gamma=self.gamma,
-                        confidence_level=conf_level,
-                        optimize_beta=True,
-                    )
-                except KeyError:
-                    if hasattr(mapie, "current_alpha"):
-                        mapie.current_alpha[alpha] = alpha
-                    else:
-                        logger.warning("MAPIE current_alpha missing; skipping adaptive update")
-            except ValueError:
-                n_samples = _effective_samples()
-                if n_samples <= 1:
-                    continue
-                alpha = self._clamp_alpha(n_samples, item_id)
-                min_alpha = (1.0 / n_samples) + 1e-6
-                if alpha < min_alpha:
-                    alpha = min_alpha
-                conf_level = 1.0 - alpha
+
+            alpha_t = self._clamp_alpha(n_eff, item_id)
+            min_alpha = (1.0 / n_eff) + 1e-6
+            if alpha_t < min_alpha:
+                alpha_t = min_alpha
+            conf_level = 1.0 - alpha_t
+
             try:
                 step_pred, step_pis = mapie.predict(
-                    X_test[step:end],
+                    X_test[idx : idx + 1],
                     ensemble=True,
                     confidence_level=conf_level,
                     optimize_beta=True,
                     allow_infinite_bounds=False,
                 )
             except ValueError:
-                return None
-            y_pred_test[step:end], y_lower[step:end], y_upper[step:end] = (
-                self._unpack_mapie_outputs(step_pred, step_pis)
-            )
+                mapie.update(X_test[idx : idx + 1], y_test[idx : idx + 1])
+                continue
 
-        return split_idx, y_test, y_pred_test, y_lower, y_upper, alpha, conf_level
+            pred_val, lower_val, upper_val = self._unpack_mapie_outputs(step_pred, step_pis)
+            y_val = float(y_test[idx])
+            error_indicator = 1.0 if (y_val < lower_val[0] or y_val > upper_val[0]) else 0.0
+            alpha_t = alpha_t + self.gamma * (error_indicator - alpha_t)
+            alpha_t = min(max(alpha_t, 1e-6), 1.0 - 1e-6)
+
+            outputs.append((idx, pred_val[0], lower_val[0], upper_val[0]))
+            mapie.update(X_test[idx : idx + 1], y_test[idx : idx + 1])
+
+        if not outputs:
+            return None
+
+        indices = np.asarray([o[0] for o in outputs], dtype=int)
+        y_pred_seq = np.asarray([o[1] for o in outputs], dtype=float)
+        y_lower_seq = np.asarray([o[2] for o in outputs], dtype=float)
+        y_upper_seq = np.asarray([o[3] for o in outputs], dtype=float)
+        y_test_seq = y_test[indices]
+
+        return split_idx + indices[0], y_test_seq, y_pred_seq, y_lower_seq, y_upper_seq, alpha_t, 1.0 - alpha_t
 
     def _unpack_mapie_outputs(
         self, y_pred: np.ndarray, y_pis: np.ndarray
@@ -531,7 +492,7 @@ class ConformalExperimentFacade:
         self._save_predictions_parquet(model_name=model_name, results=results)
         output_path = (
             predictions_dir
-            / f"{self.experiment_name}_{model_name}_conformal.npz"
+            / f"{self.experiment_name}_{model_name}_{self._run_tag()}_conformal.npz"
         )
         try:
             np.savez(
@@ -556,7 +517,7 @@ class ConformalExperimentFacade:
         predictions_dir.mkdir(parents=True, exist_ok=True)
         output_path = (
             predictions_dir
-            / f"{self.experiment_name}_{model_name}_conformal.parquet"
+            / f"{self.experiment_name}_{model_name}_{self._run_tag()}_conformal.parquet"
         )
         df = self._build_predictions_dataframe(results)
         df.to_parquet(output_path, index=False)
@@ -573,11 +534,11 @@ class ConformalExperimentFacade:
         safe_item_id = self._safe_item_id(item_id)
         parquet_path = (
             predictions_dir
-            / f"{self.experiment_name}_{model_name}_{safe_item_id}.parquet"
+            / f"{self.experiment_name}_{model_name}_{self._run_tag()}_{safe_item_id}.parquet"
         )
         npz_path = (
             predictions_dir
-            / f"{self.experiment_name}_{model_name}_{safe_item_id}.npz"
+            / f"{self.experiment_name}_{model_name}_{self._run_tag()}_{safe_item_id}.npz"
         )
         df = self._build_predictions_dataframe(results)
         df.to_parquet(parquet_path, index=False)
@@ -614,16 +575,8 @@ class ConformalExperimentFacade:
         safe = item_id.replace("/", "_").replace(" ", "_")
         return safe.replace(":", "_")
 
-    def _select_fallback_interval_keys(
-        self, quantile_map: dict[str, np.ndarray]
-    ) -> tuple[str | None, str | None, float]:
-        if "predicted_p5" in quantile_map and "predicted_p95" in quantile_map:
-            return "predicted_p5", "predicted_p95", 0.10
-        if "predicted_p05" in quantile_map and "predicted_p95" in quantile_map:
-            return "predicted_p05", "predicted_p95", 0.10
-        if "predicted_p10" in quantile_map and "predicted_p90" in quantile_map:
-            return "predicted_p10", "predicted_p90", 0.20
-        return None, None, self.alpha
+    def _run_tag(self) -> str:
+        return f"ctx{self.context_length}_pred{self.prediction_length}"
 
     def _step_datetime(self, forecast_start: Any, step: int) -> pd.Timestamp:
         if forecast_start is None:
@@ -643,8 +596,7 @@ class ConformalExperimentFacade:
                 return pd.NaT
 
     def _clamp_alpha(self, n_samples: int, item_id: str) -> float:
-        eps = 1e-6
-        min_alpha = (1.0 / n_samples) + eps
+        min_alpha = 1.0 / n_samples
         max_alpha = 1.0 - min_alpha
         alpha = float(self.alpha)
         if alpha < min_alpha:

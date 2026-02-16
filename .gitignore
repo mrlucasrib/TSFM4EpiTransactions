@@ -174,3 +174,10 @@ outputs/
 .venv*
 *.pdf
 nohup*
+
+**/logs*/
+**/artifacts**/
+*.png
+*.jpg
+*.tex
+*.parquet
