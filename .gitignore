@@ -181,3 +181,10 @@ nohup*
 *.jpg
 *.tex
 *.parquet
+*.pkl
+*.log*
+*.json
+*.npz
+*.svg
+*.csv
+*.txt

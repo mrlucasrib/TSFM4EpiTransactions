@@ -12,15 +12,15 @@ export MLFLOW_AUTOLOGGING=false
 export NEW_RELIC_MONITOR_MODE=false
 export ELASTIC_APM_ENABLED=false
 if [ -z "${local_artifacts}" ]; then
-    local_artifacts="/home/lucasribeiro/TSACP/artifacts_conformal"
+    local_artifacts="./artifacts_conformal"
     mkdir -p ${local_artifacts}
 fi
 if [ -z "${data_path}" ]; then
-    data_path="/home/lucasribeiro/data/processed_gluonts_w"
+    data_path="./processed_gluonts_w"
     mkdir -p ${data_path}
 fi
 if [ -z "${logs_trace_dir}" ]; then
-    logs_trace_dir="/home/lucasribeiro/TSACP/logs_traces_conformal"
+    logs_trace_dir="./logs_traces_conformal"
     mkdir -p ${logs_trace_dir}
 fi
 
@@ -45,7 +45,7 @@ models=(
     ["timesfm-1.0"]="timesfm timesfm-1.0"
     ["moirai-base"]="moirai moirai-1.1-R-base"
     ["moirai-moe-base"]="moirai moirai-moe-1.0-R-base"
-    # ["chronos-t5-base"]="chronos chronos-t5-base"
+    ["chronos-t5-base"]="chronos chronos-t5-base"
 )
 
 # Get model keys, store in variable and sort them
@@ -55,8 +55,11 @@ model_keys=($(for key in "${!models[@]}"; do echo "$key ${models[$key]}" | awk '
 declare -a context_prediction_pairs=(
     # "24 12"
     # "48 12"
-    "96 12"
-
+    "48 24"
+    # "96 12"
+    # "96 24"
+    # "96 48"
+    # "48 48"
 )
 
 # Loop through each model

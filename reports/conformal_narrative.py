@@ -17,6 +17,10 @@ def _format_value(value: Optional[float]) -> str:
 
 
 def _extract_overall(metrics_overall: pd.DataFrame, interval_type: str) -> dict:
+    if metrics_overall is None or metrics_overall.empty:
+        return {}
+    if "interval_type" not in metrics_overall.columns:
+        return {}
     subset = metrics_overall[metrics_overall["interval_type"] == interval_type]
     if subset.empty:
         return {}

@@ -45,6 +45,18 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="Load cached per-item metrics instead of recomputing",
     )
+    parser.add_argument(
+        "--include_models",
+        type=str,
+        default=None,
+        help="Comma-separated list of models to include (if set, only these models are analyzed)",
+    )
+    parser.add_argument(
+        "--exclude_models",
+        type=str,
+        default=None,
+        help="Comma-separated list of models to exclude from analysis",
+    )
     return parser.parse_args()
 
 
@@ -547,7 +559,16 @@ def create_autorank_plot(
         # Note: plot_stats creates its own figure, so we don't create one first
         ax = plot_stats(result)
         fig = ax.get_figure()
-        fig.set_size_inches(10, 5)
+        fig.set_size_inches(6.85, 3.5)
+        plt.rcParams.update({
+            "font.family": "serif",          # Use a serif font like Times New Roman
+            "font.serif": ["Times"],  # Specifically Times New Roman
+            "text.usetex": True,             # Use LaTeX for text rendering
+            "pgf.texsystem": "pdflatex",     # Ensure we use pdflatex for generating the plot
+            "pgf.rcfonts": False,             # Disable the use of rcParams fonts (use LaTeX's fonts)
+            "pgf.texsystem": "pdflatex"
+
+        })
         fig.savefig(output_dir / f"{metric.lower()}_autorank_cd.pdf", format="pdf", bbox_inches="tight", dpi=150)
         plt.close(fig)
         logger.info(f"Saved CD diagram to {output_dir / f'{metric.lower()}_autorank_cd.pdf'}")
@@ -603,8 +624,10 @@ def create_coverage_comparison_plot(
                 ((df["y_true"] >= df["y_lower"]) & (df["y_true"] <= df["y_upper"])).sum()
                 / len(df)
             )
+            conformal_mean_width = float((df["y_upper"] - df["y_lower"]).mean())
         else:
             conformal_coverage = np.nan
+            conformal_mean_width = np.nan
         
         # Calculate probabilistic coverage from quantile columns (p10 to p90)
         quantile_cols = sorted([col for col in df.columns if col.startswith("predicted_p")])
@@ -616,8 +639,10 @@ def create_coverage_comparison_plot(
                 ((df["y_true"] >= df[min_col]) & (df["y_true"] <= df[max_col])).sum()
                 / len(df)
             )
+            probabilistic_mean_width = float((df[max_col] - df[min_col]).mean())
         else:
             probabilistic_coverage = np.nan
+            probabilistic_mean_width = np.nan
         
         coverage_data.append({
             "database": database,
@@ -626,6 +651,8 @@ def create_coverage_comparison_plot(
             "prediction_length": pred,
             "conformal_coverage": conformal_coverage,
             "probabilistic_coverage": probabilistic_coverage,
+            "conformal_mean_width": conformal_mean_width,
+            "probabilistic_mean_width": probabilistic_mean_width,
             "n_samples": len(df),
         })
     
@@ -635,6 +662,8 @@ def create_coverage_comparison_plot(
     model_coverage = coverage_df.groupby("model").agg({
         "conformal_coverage": "mean",
         "probabilistic_coverage": "mean",
+        "conformal_mean_width": "mean",
+        "probabilistic_mean_width": "mean",
         "n_samples": "sum",
     }).reset_index()
     
@@ -683,10 +712,108 @@ def create_coverage_comparison_plot(
     fig.savefig(output_dir / "coverage_comparison.pdf", format="pdf", dpi=150, bbox_inches="tight")
     plt.close(fig)
     logger.info(f"Saved coverage comparison plot to {output_dir / 'coverage_comparison.pdf'}")
+
+    # Create coverage (x-axis) vs mean interval width (y-axis) plot
+    # Two points per model: conformal (circle) and probabilistic (triangle), connected by a line
+    fig, ax = plt.subplots(figsize=(12, 7))
+
+    cmap = plt.get_cmap("tab20")
+    marker_map = {
+        "conformal": "o",
+        "probabilistic": "^",
+    }
+
+    for idx, row in model_coverage.reset_index(drop=True).iterrows():
+        model_label = row["model_label"]
+        color = cmap(idx % 20)
+
+        x_conf = row["conformal_coverage"] * 100
+        y_conf = row["conformal_mean_width"]
+        x_prob = row["probabilistic_coverage"] * 100
+        y_prob = row["probabilistic_mean_width"]
+
+        points = [
+            ("conformal", x_conf, y_conf),
+            ("probabilistic", x_prob, y_prob),
+        ]
+        valid_points = [(name, x, y) for name, x, y in points if np.isfinite(x) and np.isfinite(y)]
+
+        if len(valid_points) == 2:
+            ax.plot(
+                [valid_points[0][1], valid_points[1][1]],
+                [valid_points[0][2], valid_points[1][2]],
+                color=color,
+                alpha=0.5,
+                linewidth=1.2,
+            )
+
+        for interval_type, x_val, y_val in valid_points:
+            ax.scatter(
+                x_val,
+                y_val,
+                color=color,
+                marker=marker_map[interval_type],
+                s=80,
+                alpha=0.9,
+            )
+
+        if np.isfinite(x_conf) and np.isfinite(y_conf):
+            ax.annotate(
+                model_label,
+                (x_conf, y_conf),
+                xytext=(5, 5),
+                textcoords="offset points",
+                fontsize=8,
+                alpha=0.9,
+            )
+
+    # Marker legend (interval type)
+    legend_handles = [
+        plt.Line2D([0], [0], marker="o", color="gray", linestyle="", markersize=8, label="ACP interval"),
+        plt.Line2D([0], [0], marker="^", color="gray", linestyle="", markersize=8, label="Probabilistic interval"),
+        plt.Line2D([0], [0], color="gray", linewidth=1.2, alpha=0.7, label="Same model pair"),
+    ]
+    ax.legend(handles=legend_handles, loc="best", fontsize=10)
+
+    ax.set_xlabel("Coverage (%)", fontsize=12, fontweight="bold")
+    ax.set_ylabel("Mean Interval Width", fontsize=12, fontweight="bold")
+    ax.set_title("Coverage vs Mean Interval Width by Model and Interval Type", fontsize=13, fontweight="bold")
+    ax.axvline(x=90, color="red", linestyle="--", linewidth=1.5, alpha=0.7)
+    ax.grid(alpha=0.3)
+
+    plt.tight_layout()
+    fig.savefig(output_dir / "coverage_vs_interval_width.pdf", format="pdf", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    logger.info(f"Saved coverage vs width plot to {output_dir / 'coverage_vs_interval_width.pdf'}")
     
     # Save coverage data
     coverage_df.to_csv(output_dir / "coverage_by_config.csv", index=False)
     model_coverage.to_csv(output_dir / "coverage_by_model.csv", index=False)
+
+
+def _filter_models(df: pd.DataFrame, include_models: str | None, exclude_models: str | None) -> pd.DataFrame:
+    """
+    Filter dataframe by model inclusion/exclusion rules.
+    
+    Args:
+        df: Input dataframe with 'model' column
+        include_models: Comma-separated list of models to include (if set, only these are kept)
+        exclude_models: Comma-separated list of models to exclude
+    
+    Returns:
+        Filtered dataframe
+    """
+    if include_models is not None:
+        allowed = set(m.strip() for m in include_models.split(","))
+        df = df[df["model"].isin(allowed)]
+        logger.info(f"Included models: {allowed}")
+    
+    if exclude_models is not None:
+        excluded = set(m.strip() for m in exclude_models.split(","))
+        df = df[~df["model"].isin(excluded)]
+        logger.info(f"Excluded models: {excluded}")
+    
+    return df
 
 
 def main() -> None:
@@ -710,6 +837,12 @@ def main() -> None:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         per_item_df.to_parquet(cache_file, index=False)
         logger.info(f"Saved per-item metrics to {cache_file}")
+    
+    # Apply model filtering
+    per_item_df = _filter_models(per_item_df, args.include_models, args.exclude_models)
+    if per_item_df.empty:
+        logger.warning("No data remaining after model filtering. Exiting.")
+        return
     
     per_item_df.to_csv(output_dir / "per_item_metrics.csv", index=False)
     
@@ -773,6 +906,23 @@ def main() -> None:
     
     # Coverage comparison plot
     input_paths = _iter_parquet_paths(data_path)
+    # Filter parquet paths by models
+    if args.include_models or args.exclude_models:
+        include_set = set(m.strip() for m in args.include_models.split(",")) if args.include_models else None
+        exclude_set = set(m.strip() for m in args.exclude_models.split(",")) if args.exclude_models else None
+        filtered_paths = []
+        for path in input_paths:
+            try:
+                _, model, _, _ = _parse_filename_metadata(path)
+                if include_set is not None and model not in include_set:
+                    continue
+                if exclude_set is not None and model in exclude_set:
+                    continue
+                filtered_paths.append(path)
+            except Exception as e:
+                logger.warning(f"Could not parse path {path}: {e}")
+        input_paths = filtered_paths
+    
     create_coverage_comparison_plot(input_paths, output_dir)
     
     logger.info(f"Analysis complete. Outputs saved to {output_dir}")
